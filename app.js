@@ -326,7 +326,7 @@ function makeAuth({ url, key }) {
   const fromToken = (j) => ({
     access_token: j.access_token, refresh_token: j.refresh_token,
     expires_at: Date.now() + (j.expires_in || 3600) * 1000,
-    user: j.user ? { id: j.user.id, email: j.user.email } : null,
+    user: j.user ? { id: j.user.id, email: j.user.email, name: (j.user.user_metadata && j.user.user_metadata.name) || '' } : null,
   });
 
   return {
@@ -342,7 +342,7 @@ function makeAuth({ url, key }) {
       const s2 = fromToken({ access_token: hash.get('access_token'), refresh_token: hash.get('refresh_token'), expires_in: +hash.get('expires_in') });
       try {
         const u = await req('/user', { headers: { Authorization: `Bearer ${s2.access_token}` } });
-        s2.user = { id: u.id, email: u.email };
+        s2.user = { id: u.id, email: u.email, name: (u.user_metadata && u.user_metadata.name) || '' };
         save(s2);
         return null;
       } catch (err) { return err.message; }
@@ -356,9 +356,12 @@ function makeAuth({ url, key }) {
       }
       return session.access_token;
     },
-    async sendLink(email) {
-      const back = location.origin + location.pathname + location.search;
-      await req(`/otp?redirect_to=${encodeURIComponent(back)}`, { method: 'POST', body: JSON.stringify({ email, create_user: true }) });
+    // Sign in and sign up are the same: Supabase emails a link, and makes the account if it's new.
+    async sendLink(email, name) {
+      const back = location.origin + location.pathname;
+      const body = { email, create_user: true };
+      if (name) body.data = { name };
+      await req(`/otp?redirect_to=${encodeURIComponent(back)}`, { method: 'POST', body: JSON.stringify(body) });
     },
     async signOut() {
       const t = session && session.access_token;
@@ -421,8 +424,14 @@ function makeSupabaseStore({ url, key }, auth) {
     async getPoll(id) {
       const r = await rpc('get_poll', { p_id: id });
       if (!r) return null;
-      return { title: r.title, tz: r.tz, dates: r.dates, startMin: r.start_min, endMin: r.end_min, step: r.step, slots: (r.slots || []).map(Number), createdAt: r.created_at, isOwner: !!r.is_owner };
+      return { title: r.title, tz: r.tz, dates: r.dates, startMin: r.start_min, endMin: r.end_min, step: r.step, slots: (r.slots || []).map(Number), createdAt: r.created_at, isOwner: !!r.is_owner, hasOwner: !!r.has_owner };
     },
+    // Polls nobody owns yet (made before sign-in existed), for creators to claim.
+    async listUnclaimed() {
+      if (!auth.user()) return [];
+      return ((await rpc('list_unclaimed_polls', {})) || []).map((r) => ({ id: r.id, title: r.title, dates: r.dates || [] }));
+    },
+    async claimPoll(id) { return rpc('claim_poll', { p_id: id }); },
     async listResponses(pollId) { return ((await rpc('list_responses', { p_poll: pollId })) || []).map(fromRow); },
     async saveResponse(pollId, rid, d) { await rpc('save_response', { p_poll: pollId, p_id: rid, p_name: d.name, p_tz: d.tz, p_slots: d.slots }); },
     async deleteResponse(pollId, rid) { await rpc('delete_response', { p_poll: pollId, p_id: rid }); },
@@ -446,7 +455,9 @@ function makeLocalStore() {
       ls.set('findatime:polls', all);
       ls.del(rkey(id));
     },
-    async getPoll(id) { const p = ls.get('findatime:polls', {})[id]; return p ? { ...p, isOwner: true } : null; },
+    async getPoll(id) { const p = ls.get('findatime:polls', {})[id]; return p ? { ...p, isOwner: true, hasOwner: true } : null; },
+    async listUnclaimed() { return []; },
+    async claimPoll() { return 'already_yours'; },
     async listPolls() { return Object.entries(ls.get('findatime:polls', {})).map(([id, p]) => ({ id, title: p.title, dates: p.dates || [] })); },
     async listResponses(id) { return Object.values(ls.get(rkey(id), {})); },
     async saveResponse(id, rid, d) { const all = ls.get(rkey(id), {}); all[rid] = { id: rid, ...d, updatedAt: Date.now() }; ls.set(rkey(id), all); },
@@ -663,9 +674,14 @@ function showCreate(store, edit = null) {
             </div>
           </div>` : ''}
       </form>
-      ${edit ? '' : '<aside class="recent" aria-live="polite" hidden></aside>'}
+      ${edit ? '' : '<aside class="recent" aria-live="polite" hidden><div class="claim-box" hidden></div><div class="mine-list"></div></aside>'}
     </section>`;
-  if (!edit) fillPollList(store, app.querySelector('.recent'));
+  if (!edit) {
+    const aside = app.querySelector('.recent');
+    const reload = () => fillPollList(store, aside);
+    reload();
+    fillClaims(store, aside, reload);
+  }
 
   const form = app.querySelector('form');
   const cal = app.querySelector('.cal');
@@ -841,19 +857,61 @@ function pollListHtml(polls, heading, canEdit) {
     ${upcoming.length ? `<ul>${upcoming.map(item).join('')}</ul>` : '<p class="hint">No upcoming polls.</p>'}
     ${past.length ? `<details class="past"><summary>Past polls (${past.length})</summary><ul>${past.map(item).join('')}</ul></details>` : ''}`;
 }
-async function fillPollList(store, el) {
-  if (!el) return;
+async function fillPollList(store, aside) {
+  if (!aside) return;
+  const el = aside.querySelector('.mine-list');
   try {
     const mine = await store.listPolls();
     el.innerHTML = mine.length
       ? pollListHtml(mine, 'Your polls', true)
       : '<h2>Your polls</h2><p class="hint">Polls you create show up here, on any device you sign in on.</p>';
-    el.hidden = false;
   } catch (err) {
     console.error(err);
     el.innerHTML = `<h2>Your polls</h2><p class="hint error">Your polls didn't load: ${esc(err.message)}.</p>`;
-    el.hidden = false;
   }
+  aside.hidden = false;
+}
+// Polls from before sign-in have no owner. Creators claim their own, on trust.
+async function fillClaims(store, aside, onClaim) {
+  const box = aside && aside.querySelector('.claim-box');
+  if (!box) return;
+  let polls = [];
+  try { polls = await store.listUnclaimed(); } catch (err) { console.error(err); return; }
+  if (!polls.length) { box.hidden = true; return; }
+  const short = (k) => fmtDay(k, { day: 'numeric', month: 'short' });
+  const range = (p) => (!p.dates.length ? '' : p.dates.length === 1 ? short(p.dates[0]) : `${short(p.dates[0])} – ${short(p.dates[p.dates.length - 1])}`);
+  box.innerHTML = `
+    <h2>Did you make any of these?</h2>
+    <p class="hint">These polls were made before accounts existed, so nobody owns them yet. Claim yours to add them to Your polls. After that, only you can see them in a list, edit them or copy their link.</p>
+    <ul>${polls.map((p) => `
+      <li>
+        <a href="?poll=${esc(p.id)}">${esc(p.title)}</a>
+        <span class="poll-dates">${esc(range(p))}</span>
+        <button type="button" class="btn claim-btn" data-claim="${esc(p.id)}">This is mine</button>
+      </li>`).join('')}</ul>`;
+  box.hidden = false;
+  aside.hidden = false;
+  box.querySelectorAll('[data-claim]').forEach((btn) => btn.addEventListener('click', async () => {
+    btn.disabled = true;
+    btn.textContent = 'Claiming…';
+    try {
+      const result = await store.claimPoll(btn.dataset.claim);
+      const li = btn.closest('li');
+      if (result === 'claimed' || result === 'already_yours') li.remove();
+      else { btn.replaceWith(Object.assign(document.createElement('span'), { className: 'poll-dates', textContent: 'Someone else just claimed this one' })); }
+      if (!box.querySelector('li [data-claim]')) box.hidden = true;
+      onClaim();
+    } catch (err) {
+      btn.disabled = false;
+      btn.textContent = 'This is mine';
+      alertIn(box, `That didn't work: ${err.message}.`);
+    }
+  }));
+}
+function alertIn(el, msg) {
+  let p = el.querySelector('.form-error');
+  if (!p) { p = document.createElement('p'); p.className = 'form-error'; p.setAttribute('role', 'alert'); el.appendChild(p); }
+  p.textContent = msg;
 }
 function fillRecentList(el) {
   const recent = ls.get('findatime:recent', []).map((r) => ({ id: r.id, title: r.title, dates: null }));
@@ -866,45 +924,69 @@ function fillRecentList(el) {
 /* Sign in (poll owners only)                                          */
 /* ------------------------------------------------------------------ */
 
-function showSignIn(store, error) {
+function showSignIn(store, error, mode = 'signin') {
+  const join = mode === 'join';
   app.innerHTML = `
     <section class="create">
       <div class="create-intro">
         <h1>Find a time that works for everyone</h1>
-        <p class="lede">Sign in to create a poll and see the ones you've made. To answer a poll, just open the link you were sent. No account needed.</p>
+        <p class="lede">Creators sign in to make polls and see the ones they've made. To answer a poll, just open the link you were sent. No account needed.</p>
       </div>
-      <form class="card create-form signin-form" novalidate>
-        <label class="field">
-          <span>Your email</span>
-          <input type="email" name="email" autocomplete="email" inputmode="email" placeholder="you@example.com" required>
-        </label>
-        <p class="form-error" role="alert"${error ? '' : ' hidden'}>${error ? `Sign-in didn't work: ${esc(error)}. Request a new link below.` : ''}</p>
-        <button class="btn primary" type="submit">Email me a sign-in link</button>
-        <p class="hint">We'll email you a link. Open it on this device to sign in. No password needed.</p>
-      </form>
+      <div class="card create-form signin-card">
+        <div class="auth-tabs" role="tablist">
+          <button type="button" role="tab" data-mode="signin" aria-selected="${!join}">Sign in</button>
+          <button type="button" role="tab" data-mode="join" aria-selected="${join}">Create creator account</button>
+        </div>
+        <form class="signin-form" novalidate>
+          ${join ? `
+          <label class="field">
+            <span>Your name</span>
+            <input name="name" autocomplete="name" maxlength="60" placeholder="What your friends call you" required>
+          </label>` : ''}
+          <label class="field">
+            <span>Your email</span>
+            <input type="email" name="email" autocomplete="email" inputmode="email" placeholder="you@example.com" required>
+          </label>
+          <p class="form-error" role="alert"${error ? '' : ' hidden'}>${error ? `Sign-in didn't work: ${esc(error)}. Request a new link below.` : ''}</p>
+          <button class="btn primary" type="submit">${join ? 'Create my account' : 'Email me a sign-in link'}</button>
+          <p class="hint">${join
+            ? "We'll email you a link to confirm your account. Open it on this device and you're in. No password needed."
+            : "We'll email you a link. Open it on this device to sign in. No password needed. New here? Use Create creator account."}</p>
+        </form>
+      </div>
       <aside class="recent" hidden></aside>
     </section>`;
   fillRecentList(app.querySelector('.recent'));
-  const form = app.querySelector('form');
+  app.querySelectorAll('.auth-tabs [data-mode]').forEach((t) => t.addEventListener('click', () => {
+    if (t.dataset.mode !== mode) {
+      history.replaceState(null, '', t.dataset.mode === 'join' ? '?join=1' : location.pathname);
+      showSignIn(store, null, t.dataset.mode);
+    }
+  }));
+  const form = app.querySelector('.signin-form');
   const errEl = form.querySelector('.form-error');
+  (join ? form.name : form.email).focus({ preventScroll: true });
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     const email = form.email.value.trim();
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { errEl.textContent = 'Enter the email address you want to sign in with.'; errEl.hidden = false; form.email.focus(); return; }
-    const btn = form.querySelector('button');
+    const name = join ? form.name.value.trim().replace(/\s+/g, ' ') : '';
+    const fail = (m, field) => { errEl.textContent = m; errEl.hidden = false; if (field) field.focus(); };
+    if (join && !name) return fail('Add your name so people know whose poll it is.', form.name);
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return fail('Enter the email address you want to sign in with.', form.email);
+    const btn = form.querySelector('button[type=submit]');
+    const label = btn.textContent;
     btn.disabled = true; btn.textContent = 'Sending…';
     try {
-      await auth.sendLink(email);
+      await auth.sendLink(email, name);
       form.innerHTML = `
         <h2>Check your email</h2>
-        <p>We sent a sign-in link to <strong>${esc(email)}</strong>. Open it on this device and you'll come straight back here, signed in.</p>
+        <p>We sent a link to <strong>${esc(email)}</strong>. Open it on this device and you'll come straight back here, signed in.</p>
         <p class="hint">Nothing there after a few minutes? Check your spam folder, or <a href="">try again</a>.</p>`;
     } catch (err) {
-      btn.disabled = false; btn.textContent = 'Email me a sign-in link';
-      errEl.textContent = /rate|seconds|too many/i.test(err.message)
+      btn.disabled = false; btn.textContent = label;
+      fail(/rate|seconds|too many/i.test(err.message)
         ? `Too many sign-in emails just now (${err.message}). Wait a little and try again.`
-        : `The link wasn't sent: ${err.message}.`;
-      errEl.hidden = false;
+        : `The email wasn't sent: ${err.message}.`);
     }
   });
 }
@@ -914,8 +996,8 @@ function renderAccount() {
   if (!el || !auth.enabled) return;
   const u = auth.user();
   el.innerHTML = u
-    ? `<span class="account-email">${esc(u.email)}</span><button type="button" class="link-btn" data-auth="signout">Sign out</button>`
-    : (new URLSearchParams(location.search).get('poll') ? '<a href="./">Sign in to make your own poll</a>' : '');
+    ? `<span class="account-email" title="${esc(u.email)}">${esc(u.name || u.email)}</span><button type="button" class="link-btn" data-auth="signout">Sign out</button>`
+    : (new URLSearchParams(location.search).get('poll') ? '<a href="./">Sign in</a><a href="./?join=1">Create creator account</a>' : '');
   el.hidden = !el.innerHTML;
   const out = el.querySelector('[data-auth=signout]');
   if (out) out.addEventListener('click', async () => { await auth.signOut(); location.href = './'; });
@@ -994,6 +1076,9 @@ async function showPoll(store, id) {
         <div class="head-actions">
           <button class="btn" type="button" data-act="copy">Copy link</button>
           <button class="btn" type="button" data-act="edit">Edit poll</button>
+        </div>` : auth.enabled && auth.user() && !poll.hasOwner ? `
+        <div class="head-actions">
+          <button class="btn" type="button" data-act="claim" title="This poll was made before accounts existed">This is my poll</button>
         </div>` : ''}
       </div>
       <div class="tzline">
@@ -1759,6 +1844,19 @@ async function showPoll(store, id) {
       setTimeout(() => { act.textContent = 'Copy link'; }, 2000);
     }
     if (a === 'edit') location.href = `?poll=${id}&edit=1`;
+    if (a === 'claim') {
+      act.disabled = true;
+      act.textContent = 'Claiming…';
+      try {
+        const r = await store.claimPoll(id);
+        if (r === 'taken') { act.textContent = 'Someone else claimed it'; return; }
+        location.reload();
+      } catch (err) {
+        act.disabled = false;
+        act.textContent = 'This is my poll';
+        window.alert(`That didn't work: ${err.message}.`);
+      }
+    }
     if (a === 'tz-mine') setTz(detectTz());
     if (a === 'see-results') {
       switchTab('group');
@@ -1841,7 +1939,7 @@ async function main() {
   const id = (params.get('poll') || '').trim();
   if (id && params.get('edit')) await showEdit(store, id);
   else if (id) await showPoll(store, id);
-  else if (auth.enabled && !auth.user()) showSignIn(store, signInError);
+  else if (auth.enabled && !auth.user()) showSignIn(store, signInError, params.get('join') ? 'join' : 'signin');
   else showCreate(store);
 }
 

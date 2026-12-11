@@ -7,6 +7,8 @@
 --     see the list of their polls, and edit or delete them.
 --   * Anyone with a poll's link can open it and add, edit or remove answers, like When2meet.
 --     Without the link, nobody can list polls or read answers.
+--   * Polls made before sign-in existed have no owner. Any signed-in creator sees the list of
+--     unclaimed polls and can claim theirs (on trust). Once claimed, only the owner sees it listed.
 
 create extension if not exists pgcrypto with schema extensions;
 
@@ -52,13 +54,15 @@ drop policy if exists "remove responses" on public.responses;
 create policy "owners read their polls" on public.polls
   for select to authenticated using (owner_id = auth.uid());
 
--- Old manage-key and admin-password setup, replaced by sign-in.
+-- Manage keys and the admin password from before sign-in are no longer used.
+drop table if exists private.poll_keys;
+drop table if exists private.admin;
+
+-- The old functions that used manage keys to edit polls, replaced by sign-in.
 drop function if exists public.can_manage_poll(text, text);
 drop function if exists public.create_poll(text, text, text, text[], int, int, int, bigint[], text);
 drop function if exists public.update_poll(text, text, text, text[], int, int, int, bigint[], text);
 drop function if exists public.delete_poll(text, text);
-drop table if exists private.poll_keys;
-drop table if exists private.admin;
 
 -- Anyone with the link: read one poll.
 create or replace function public.get_poll(p_id text)
@@ -69,7 +73,8 @@ as $$
     'id', p.id, 'title', p.title, 'tz', p.tz, 'dates', p.dates,
     'start_min', p.start_min, 'end_min', p.end_min, 'step', p.step, 'slots', p.slots,
     'created_at', p.created_at,
-    'is_owner', p.owner_id is not null and p.owner_id = auth.uid())
+    'is_owner', p.owner_id is not null and p.owner_id = auth.uid(),
+    'has_owner', p.owner_id is not null)
   from public.polls p where p.id = p_id;
 $$;
 
@@ -151,7 +156,42 @@ begin
 end;
 $$;
 
+-- Signed-in creators: see polls nobody owns yet, and claim one as theirs (on trust).
+create or replace function public.list_unclaimed_polls()
+returns json
+language sql stable security definer set search_path = ''
+as $$
+  select case when auth.uid() is null then '[]'::json else coalesce(json_agg(json_build_object(
+    'id', p.id, 'title', p.title, 'dates', p.dates, 'created_at', p.created_at)
+    order by p.created_at desc), '[]'::json) end
+  from public.polls p where p.owner_id is null;
+$$;
+
+-- Returns 'claimed', 'already_yours', 'taken' (someone else claimed it first) or 'not_found'.
+create or replace function public.claim_poll(p_id text)
+returns text
+language plpgsql security definer set search_path = ''
+as $$
+declare
+  v_owner uuid;
+begin
+  if auth.uid() is null then
+    raise exception 'Sign in to claim a poll';
+  end if;
+  select owner_id into v_owner from public.polls where id = p_id;
+  if not found then return 'not_found'; end if;
+  if v_owner = auth.uid() then return 'already_yours'; end if;
+  if v_owner is not null then return 'taken'; end if;
+  update public.polls set owner_id = auth.uid() where id = p_id and owner_id is null;
+  return 'claimed';
+end;
+$$;
+
+drop function if exists public.claim_poll(text, text);
+
 revoke all on function public.get_poll(text) from public;
+revoke all on function public.claim_poll(text) from public;
+revoke all on function public.list_unclaimed_polls() from public;
 revoke all on function public.list_responses(text) from public;
 revoke all on function public.save_response(text, text, text, text, bigint[]) from public;
 revoke all on function public.delete_response(text, text) from public;
@@ -166,3 +206,5 @@ grant execute on function public.delete_response(text, text) to anon, authentica
 grant execute on function public.create_poll(text, text, text, text[], int, int, int, bigint[]) to authenticated;
 grant execute on function public.update_poll(text, text, text, text[], int, int, int, bigint[]) to authenticated;
 grant execute on function public.delete_poll(text) to authenticated;
+grant execute on function public.claim_poll(text) to authenticated;
+grant execute on function public.list_unclaimed_polls() to authenticated;

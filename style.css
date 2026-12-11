@@ -84,8 +84,19 @@ button, input, select { font: inherit; color: inherit; }
 .site { max-width: 1640px; margin: 0 auto; padding: 20px 16px 8px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 16px; }
 .account { display: flex; align-items: baseline; gap: 12px; font-size: .9rem; color: var(--muted); min-width: 0; }
 .account-email { overflow-wrap: anywhere; }
+.signin-card { gap: 18px; }
+.signin-form { display: grid; gap: 20px; }
 .signin-form h2 { font-size: 1.3rem; }
 .signin-form p { margin: 0; }
+.auth-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; background: var(--sunk); border: 1px solid var(--line-soft); border-radius: 12px; padding: 4px; }
+.auth-tabs button { border: 0; background: transparent; padding: 9px 8px; border-radius: 9px; font-weight: 700; cursor: pointer; color: var(--muted); }
+.auth-tabs button[aria-selected="true"] { background: var(--surface); color: var(--ink); box-shadow: 0 1px 2px rgba(23, 32, 49, .12); }
+.claim-box { background: var(--surface); border: 1px solid var(--line-soft); border-radius: var(--radius); padding: 18px; margin-bottom: 24px; }
+.claim-box h2 { margin-bottom: 6px; }
+.claim-box > .hint { margin-bottom: 8px; }
+.claim-box li { align-items: center; }
+.claim-btn { margin-left: auto; padding: 5px 12px; font-size: .85rem; }
+.account a { color: var(--accent); }
 .hint.error { color: var(--danger); }
 .brand {
   font-family: var(--font-display);

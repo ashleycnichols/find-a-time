@@ -9,7 +9,7 @@ It's a static site: plain HTML, CSS and JavaScript, with no build step. Answers 
 ## How it works
 
 - **Create a poll:** pick the days, the hours, the slot length and the time zone those hours are in. You get a link to share.
-- **Owner accounts:** poll owners sign in with a link emailed to them (no password). Only a signed-in owner can create polls, see their list of polls, copy a poll's link, and edit or delete it. **Your polls** on the home page is the same on any device you sign in on.
+- **Creator accounts:** anyone who wants to make polls taps **Create creator account** on the home page, enters their name and email, and opens the link emailed to them. After that they sign in the same way, with no password. Only a signed-in owner can create polls, see their list of polls, copy a poll's link, and edit or delete it. **Your polls** on the home page is the same on any device you sign in on.
 - **Answering needs no account:** anyone with a poll's link can open it and add their times, just by typing their name.
 - **Answer a poll:** type your name, then mark each day separately by dragging up or down that day's column, or tapping single slots. Changes save automatically. Typing the same name later lets you edit your times.
 - **Group view:** the darker a time, the more people can make it. Point at or tap a time to see a pop-up of who's free and who isn't.
@@ -75,8 +75,7 @@ If your database was set up before sign-in existed:
 
 1. Do step 2 above (URL Configuration).
 2. Run the new `supabase-setup.sql` in the SQL Editor. It keeps your polls and answers, and removes the old manage links and admin password.
-3. Sign in on the site once.
-4. Open `supabase-claim-polls.sql`, put your email in it, and run it in the SQL Editor. That makes you the owner of all the polls made before sign-in.
+3. Sign in on the site. Polls made before accounts existed show under **Did you make any of these?** Tap **This is mine** on yours (or **This is my poll** on the poll's page). Claiming works on trust, and once a poll is claimed, only its owner sees it in a list and can edit it or copy its link.
 
 ## Try it before setting up
 
