@@ -400,6 +400,14 @@ button, input, select { font: inherit; color: inherit; }
 @media (max-width: 860px) {
   .create { grid-template-columns: minmax(0, 1fr); padding-top: 16px; }
   .create-form { grid-row: auto; order: 2; }
+  /* Sign-in on phones: the form comes first, right under the site name, so it stays above the keyboard. */
+  .signin-view { padding-top: 4px; gap: 20px; }
+  .signin-view .create-form { order: 0; padding: 16px; }
+  .signin-view .create-intro { order: 1; }
+  .signin-view .recent { order: 2; }
+  .signin-view .create-intro h1 { font-size: 1.6rem; max-width: none; }
+  .signin-view .lede { font-size: 1rem; margin-top: 8px; }
+  .auth-tabs button { font-size: .9rem; padding: 8px 6px; }
   .recent { order: 1; }
 }
 @media (max-width: 760px) {

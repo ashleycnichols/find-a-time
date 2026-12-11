@@ -927,7 +927,7 @@ function fillRecentList(el) {
 function showSignIn(store, error, mode = 'signin') {
   const join = mode === 'join';
   app.innerHTML = `
-    <section class="create">
+    <section class="create signin-view">
       <div class="create-intro">
         <h1>Find a time that works for everyone</h1>
         <p class="lede">Creators sign in to make polls and see the ones they've made. To answer a poll, just open the link you were sent. No account needed.</p>
@@ -941,11 +941,11 @@ function showSignIn(store, error, mode = 'signin') {
           ${join ? `
           <label class="field">
             <span>Your name</span>
-            <input name="name" autocomplete="name" maxlength="60" placeholder="What your friends call you" required>
+            <input name="name" autocomplete="name" maxlength="60" placeholder="What your friends call you" enterkeyhint="next" required>
           </label>` : ''}
           <label class="field">
             <span>Your email</span>
-            <input type="email" name="email" autocomplete="email" inputmode="email" placeholder="you@example.com" required>
+            <input type="email" name="email" autocomplete="email" inputmode="email" autocapitalize="off" spellcheck="false" placeholder="you@example.com" enterkeyhint="send" required>
           </label>
           <p class="form-error" role="alert"${error ? '' : ' hidden'}>${error ? `Sign-in didn't work: ${esc(error)}. Request a new link below.` : ''}</p>
           <button class="btn primary" type="submit">${join ? 'Create my account' : 'Email me a sign-in link'}</button>
@@ -965,7 +965,16 @@ function showSignIn(store, error, mode = 'signin') {
   }));
   const form = app.querySelector('.signin-form');
   const errEl = form.querySelector('.form-error');
-  (join ? form.name : form.email).focus({ preventScroll: true });
+  // On phones, don't open the keyboard by itself; when it opens, keep the box being typed in visible.
+  const touch = matchMedia('(pointer: coarse)').matches;
+  if (!touch) (join ? form.name : form.email).focus({ preventScroll: true });
+  const keepVisible = () => {
+    const el = document.activeElement;
+    if (el && form.contains(el) && el.matches('input')) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  };
+  form.addEventListener('focusin', () => { if (touch) setTimeout(keepVisible, 300); });
+  if (touch && window.visualViewport) visualViewport.addEventListener('resize', keepVisible);
+  if (join) form.name.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); form.email.focus(); } });
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     const email = form.email.value.trim();
