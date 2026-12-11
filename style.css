@@ -81,7 +81,12 @@ button, input, select { font: inherit; color: inherit; }
   text-align: center;
 }
 
-.site { max-width: 1640px; margin: 0 auto; padding: 20px 16px 8px; }
+.site { max-width: 1640px; margin: 0 auto; padding: 20px 16px 8px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 16px; }
+.account { display: flex; align-items: baseline; gap: 12px; font-size: .9rem; color: var(--muted); min-width: 0; }
+.account-email { overflow-wrap: anywhere; }
+.signin-form h2 { font-size: 1.3rem; }
+.signin-form p { margin: 0; }
+.hint.error { color: var(--danger); }
 .brand {
   font-family: var(--font-display);
   font-weight: 800;

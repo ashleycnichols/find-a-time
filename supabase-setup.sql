@@ -1,6 +1,12 @@
 -- Find a time: database setup.
 -- Paste this whole file into Supabase > SQL Editor > New query, then click Run.
 -- It's safe to run more than once, and running it again keeps existing polls and answers.
+--
+-- How access works:
+--   * Poll owners sign in with an emailed link. Only a signed-in owner can create polls,
+--     see the list of their polls, and edit or delete them.
+--   * Anyone with a poll's link can open it and add, edit or remove answers, like When2meet.
+--     Without the link, nobody can list polls or read answers.
 
 create extension if not exists pgcrypto with schema extensions;
 
@@ -15,6 +21,8 @@ create table if not exists public.polls (
   slots      bigint[] not null check (cardinality(slots) between 1 and 2000),
   created_at timestamptz not null default now()
 );
+alter table public.polls add column if not exists owner_id uuid references auth.users(id) on delete set null;
+create index if not exists polls_owner_idx on public.polls (owner_id);
 
 create table if not exists public.responses (
   poll_id    text not null references public.polls(id) on delete cascade,
@@ -26,112 +34,135 @@ create table if not exists public.responses (
   primary key (poll_id, id)
 );
 
--- Secrets live in a private schema the website can't read.
-create schema if not exists private;
-revoke all on schema private from anon, authenticated;
-
--- Each poll's manage key (saved in its creator's browser), stored hashed.
-create table if not exists private.poll_keys (
-  poll_id  text primary key references public.polls(id) on delete cascade,
-  key_hash text not null
-);
-
--- One admin password that can edit or delete any poll. Set it with
--- supabase-admin-password.sql.
-create table if not exists private.admin (
-  id            int primary key default 1 check (id = 1),
-  password_hash text not null
-);
-
--- Access rules. The site uses the public key, so this is what keeps things safe.
--- Anyone with a poll link can read it and add, edit or remove answers, like When2meet.
--- Polls can only be created, edited or deleted through the functions below.
+-- Lock the tables down. The site reads and writes through the functions below.
 alter table public.polls     enable row level security;
 alter table public.responses enable row level security;
-
-revoke insert, update, delete on public.polls from anon, authenticated;
-grant select                         on public.polls     to anon, authenticated;
-grant select, insert, update, delete on public.responses to anon, authenticated;
+revoke all on public.polls     from anon, authenticated;
+revoke all on public.responses from anon, authenticated;
+grant select on public.polls to authenticated; -- owners list their own polls (policy below)
 
 drop policy if exists "read polls"       on public.polls;
 drop policy if exists "create polls"     on public.polls;
+drop policy if exists "owners read their polls" on public.polls;
 drop policy if exists "read responses"   on public.responses;
 drop policy if exists "add responses"    on public.responses;
 drop policy if exists "edit responses"   on public.responses;
 drop policy if exists "remove responses" on public.responses;
 
-create policy "read polls"       on public.polls     for select to anon, authenticated using (true);
-create policy "read responses"   on public.responses for select to anon, authenticated using (true);
-create policy "add responses"    on public.responses for insert to anon, authenticated with check (true);
-create policy "edit responses"   on public.responses for update to anon, authenticated using (true) with check (true);
-create policy "remove responses" on public.responses for delete to anon, authenticated using (true);
+create policy "owners read their polls" on public.polls
+  for select to authenticated using (owner_id = auth.uid());
 
--- True if the key is this poll's manage key or the admin password.
-create or replace function public.can_manage_poll(p_id text, p_key text)
-returns boolean
+-- Old manage-key and admin-password setup, replaced by sign-in.
+drop function if exists public.can_manage_poll(text, text);
+drop function if exists public.create_poll(text, text, text, text[], int, int, int, bigint[], text);
+drop function if exists public.update_poll(text, text, text, text[], int, int, int, bigint[], text);
+drop function if exists public.delete_poll(text, text);
+drop table if exists private.poll_keys;
+drop table if exists private.admin;
+
+-- Anyone with the link: read one poll.
+create or replace function public.get_poll(p_id text)
+returns json
 language sql stable security definer set search_path = ''
 as $$
-  select coalesce(char_length(p_key) between 1 and 200, false) and (
-    exists (select 1 from private.poll_keys k
-            where k.poll_id = p_id and k.key_hash = extensions.crypt(p_key, k.key_hash))
-    or exists (select 1 from private.admin a
-               where a.password_hash = extensions.crypt(p_key, a.password_hash)
-                 -- ignore the admin password if the placeholder was never changed
-                 and a.password_hash <> extensions.crypt('PUT-YOUR-PASSWORD-HERE', a.password_hash))
-  );
+  select json_build_object(
+    'id', p.id, 'title', p.title, 'tz', p.tz, 'dates', p.dates,
+    'start_min', p.start_min, 'end_min', p.end_min, 'step', p.step, 'slots', p.slots,
+    'created_at', p.created_at,
+    'is_owner', p.owner_id is not null and p.owner_id = auth.uid())
+  from public.polls p where p.id = p_id;
 $$;
 
-create or replace function public.create_poll(
-  p_id text, p_title text, p_tz text, p_dates text[],
-  p_start int, p_end int, p_step int, p_slots bigint[], p_key text)
+-- Anyone with the link: read, add, change and remove answers on that poll.
+create or replace function public.list_responses(p_poll text)
+returns json
+language sql stable security definer set search_path = ''
+as $$
+  select coalesce(json_agg(json_build_object(
+    'id', r.id, 'name', r.name, 'tz', r.tz, 'slots', r.slots, 'updated_at', r.updated_at)
+    order by r.updated_at), '[]'::json)
+  from public.responses r where r.poll_id = p_poll;
+$$;
+
+create or replace function public.save_response(p_poll text, p_id text, p_name text, p_tz text, p_slots bigint[])
 returns void
 language plpgsql security definer set search_path = ''
 as $$
 begin
-  if p_key is null or char_length(p_key) < 20 then
-    raise exception 'A manage key is needed to create a poll';
+  if not exists (select 1 from public.polls where id = p_poll) then
+    raise exception 'This poll no longer exists';
   end if;
-  insert into public.polls (id, title, tz, dates, start_min, end_min, step, slots)
-  values (p_id, p_title, p_tz, p_dates, p_start, p_end, p_step, p_slots);
-  insert into private.poll_keys (poll_id, key_hash)
-  values (p_id, extensions.crypt(p_key, extensions.gen_salt('bf')));
+  insert into public.responses (poll_id, id, name, tz, slots, updated_at)
+  values (p_poll, p_id, p_name, p_tz, coalesce(p_slots, '{}'), now())
+  on conflict (poll_id, id) do update
+    set name = excluded.name, tz = excluded.tz, slots = excluded.slots, updated_at = now();
+end;
+$$;
+
+create or replace function public.delete_response(p_poll text, p_id text)
+returns void
+language sql security definer set search_path = ''
+as $$
+  delete from public.responses where poll_id = p_poll and id = p_id;
+$$;
+
+-- Signed-in owners only: create, change and delete their own polls.
+create or replace function public.create_poll(
+  p_id text, p_title text, p_tz text, p_dates text[],
+  p_start int, p_end int, p_step int, p_slots bigint[])
+returns void
+language plpgsql security definer set search_path = ''
+as $$
+begin
+  if auth.uid() is null then
+    raise exception 'Sign in to create a poll';
+  end if;
+  insert into public.polls (id, title, tz, dates, start_min, end_min, step, slots, owner_id)
+  values (p_id, p_title, p_tz, p_dates, p_start, p_end, p_step, p_slots, auth.uid());
 end;
 $$;
 
 create or replace function public.update_poll(
   p_id text, p_title text, p_tz text, p_dates text[],
-  p_start int, p_end int, p_step int, p_slots bigint[], p_key text)
+  p_start int, p_end int, p_step int, p_slots bigint[])
 returns void
 language plpgsql security definer set search_path = ''
 as $$
 begin
-  if not public.can_manage_poll(p_id, p_key) then
-    raise exception 'That password or manage key does not work for this poll';
-  end if;
   update public.polls
      set title = p_title, tz = p_tz, dates = p_dates, start_min = p_start,
          end_min = p_end, step = p_step, slots = p_slots
-   where id = p_id;
+   where id = p_id and owner_id = auth.uid();
+  if not found then
+    raise exception 'Only the person who made this poll can change it';
+  end if;
 end;
 $$;
 
-create or replace function public.delete_poll(p_id text, p_key text)
+create or replace function public.delete_poll(p_id text)
 returns void
 language plpgsql security definer set search_path = ''
 as $$
 begin
-  if not public.can_manage_poll(p_id, p_key) then
-    raise exception 'That password or manage key does not work for this poll';
+  delete from public.polls where id = p_id and owner_id = auth.uid();
+  if not found then
+    raise exception 'Only the person who made this poll can delete it';
   end if;
-  delete from public.polls where id = p_id;
 end;
 $$;
 
-revoke all on function public.can_manage_poll(text, text) from public;
-revoke all on function public.create_poll(text, text, text, text[], int, int, int, bigint[], text) from public;
-revoke all on function public.update_poll(text, text, text, text[], int, int, int, bigint[], text) from public;
-revoke all on function public.delete_poll(text, text) from public;
-grant execute on function public.can_manage_poll(text, text) to anon, authenticated;
-grant execute on function public.create_poll(text, text, text, text[], int, int, int, bigint[], text) to anon, authenticated;
-grant execute on function public.update_poll(text, text, text, text[], int, int, int, bigint[], text) to anon, authenticated;
-grant execute on function public.delete_poll(text, text) to anon, authenticated;
+revoke all on function public.get_poll(text) from public;
+revoke all on function public.list_responses(text) from public;
+revoke all on function public.save_response(text, text, text, text, bigint[]) from public;
+revoke all on function public.delete_response(text, text) from public;
+revoke all on function public.create_poll(text, text, text, text[], int, int, int, bigint[]) from public;
+revoke all on function public.update_poll(text, text, text, text[], int, int, int, bigint[]) from public;
+revoke all on function public.delete_poll(text) from public;
+
+grant execute on function public.get_poll(text) to anon, authenticated;
+grant execute on function public.list_responses(text) to anon, authenticated;
+grant execute on function public.save_response(text, text, text, text, bigint[]) to anon, authenticated;
+grant execute on function public.delete_response(text, text) to anon, authenticated;
+grant execute on function public.create_poll(text, text, text, text[], int, int, int, bigint[]) to authenticated;
+grant execute on function public.update_poll(text, text, text, text[], int, int, int, bigint[]) to authenticated;
+grant execute on function public.delete_poll(text) to authenticated;

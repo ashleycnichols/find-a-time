@@ -308,13 +308,84 @@ function fmtDay(key, opts) {
 /* Storage: Supabase (shared) or this browser only (demo)              */
 /* ------------------------------------------------------------------ */
 
-function makeSupabaseStore({ url, key }) {
+/* Sign-in for poll owners: Supabase Auth with an emailed sign-in link. */
+function makeAuth({ url, key }) {
+  const base = url.replace(/\/+$/, '').replace(/\/rest\/v1$/, '') + '/auth/v1';
+  const STORE = 'findatime:session';
+  let session = ls.get(STORE, null);
+  const headers = { apikey: key, 'Content-Type': 'application/json' };
+  async function req(path, opts = {}) {
+    const res = await fetch(base + path, { ...opts, headers: { ...headers, ...(opts.headers || {}) } });
+    const text = await res.text();
+    let j = null;
+    try { j = text ? JSON.parse(text) : null; } catch { /* not JSON */ }
+    if (!res.ok) throw new Error((j && (j.msg || j.error_description || j.message || j.error)) || `${res.status}`);
+    return j;
+  }
+  const save = (s2) => { session = s2; if (s2) ls.set(STORE, s2); else ls.del(STORE); };
+  const fromToken = (j) => ({
+    access_token: j.access_token, refresh_token: j.refresh_token,
+    expires_at: Date.now() + (j.expires_in || 3600) * 1000,
+    user: j.user ? { id: j.user.id, email: j.user.email } : null,
+  });
+
+  return {
+    enabled: true,
+    user: () => (session && session.user) || null,
+    // After someone clicks the emailed link, Supabase sends them back with the session in the
+    // address (#access_token=...). Keep it and tidy the address bar. Returns an error message, if any.
+    async fromRedirect() {
+      const hash = location.hash.startsWith('#') ? new URLSearchParams(location.hash.slice(1)) : null;
+      if (!hash || (!hash.get('access_token') && !hash.get('error_description'))) return null;
+      history.replaceState(null, '', location.pathname + location.search);
+      if (hash.get('error_description')) return hash.get('error_description').replace(/\+/g, ' ');
+      const s2 = fromToken({ access_token: hash.get('access_token'), refresh_token: hash.get('refresh_token'), expires_in: +hash.get('expires_in') });
+      try {
+        const u = await req('/user', { headers: { Authorization: `Bearer ${s2.access_token}` } });
+        s2.user = { id: u.id, email: u.email };
+        save(s2);
+        return null;
+      } catch (err) { return err.message; }
+    },
+    // A current access token, refreshed when it's about to expire; null when signed out.
+    async token() {
+      if (!session) return null;
+      if (Date.now() > session.expires_at - 60000) {
+        try { save(fromToken(await req('/token?grant_type=refresh_token', { method: 'POST', body: JSON.stringify({ refresh_token: session.refresh_token }) }))); }
+        catch { save(null); return null; }
+      }
+      return session.access_token;
+    },
+    async sendLink(email) {
+      const back = location.origin + location.pathname + location.search;
+      await req(`/otp?redirect_to=${encodeURIComponent(back)}`, { method: 'POST', body: JSON.stringify({ email, create_user: true }) });
+    },
+    async signOut() {
+      const t = session && session.access_token;
+      save(null);
+      if (t) { try { await req('/logout', { method: 'POST', headers: { Authorization: `Bearer ${t}` } }); } catch { /* already signed out */ } }
+    },
+  };
+}
+
+// Demo mode has no accounts: you're always the owner of everything on this device.
+const demoAuth = {
+  enabled: false,
+  user: () => ({ id: 'demo', email: 'demo mode' }),
+  async fromRedirect() { return null; },
+  async token() { return null; },
+  async sendLink() { throw new Error('sign-in needs Supabase details in config.js'); },
+  async signOut() {},
+};
+
+function makeSupabaseStore({ url, key }, auth) {
   const base = url.replace(/\/+$/, '').replace(/\/rest\/v1$/, '') + '/rest/v1';
   const headers = { apikey: key, 'Content-Type': 'application/json' };
-  if (key.startsWith('eyJ')) headers.Authorization = `Bearer ${key}`; // legacy anon JWT keys
 
   async function call(path, opts = {}) {
-    const res = await fetch(base + path, { ...opts, headers: { ...headers, ...(opts.headers || {}) } });
+    const token = await auth.token();
+    const authz = token ? { Authorization: `Bearer ${token}` } : key.startsWith('eyJ') ? { Authorization: `Bearer ${key}` } : {};
+    const res = await fetch(base + path, { ...opts, headers: { ...headers, ...authz, ...(opts.headers || {}) } });
     if (!res.ok) {
       let msg = `${res.status}`;
       try { const j = await res.json(); msg = j.message || j.hint || msg; } catch { /* no body */ }
@@ -326,55 +397,35 @@ function makeSupabaseStore({ url, key }) {
     const text = await res.text();
     return text ? JSON.parse(text) : null;
   }
-  const q = encodeURIComponent;
   const fromRow = (r) => ({ id: r.id, name: r.name, tz: r.tz, slots: (r.slots || []).map(Number), updatedAt: r.updated_at });
-
   const pollArgs = (p) => ({ p_title: p.title, p_tz: p.tz, p_dates: p.dates, p_start: p.startMin, p_end: p.endMin, p_step: p.step, p_slots: p.slots });
-  const rpc = (fn, body) => call(`/rpc/${fn}`, { method: 'POST', body: JSON.stringify(body) });
-  const missingSetup = (err) => err.status === 404 || /function|schema cache/i.test(err.message);
+  const missingSetup = (err) => err.status === 404 || /could not find the function|schema cache/i.test(err.message);
+  const rpc = async (fn, body) => {
+    try { return await call(`/rpc/${fn}`, { method: 'POST', body: JSON.stringify(body) }); } catch (err) {
+      if (missingSetup(err)) throw new Error('the database needs updating. Run supabase-setup.sql again in Supabase');
+      throw err;
+    }
+  };
 
   return {
     mode: 'supabase',
-    async createPoll(id, p, key) {
-      try {
-        await rpc('create_poll', { p_id: id, ...pollArgs(p), p_key: key });
-      } catch (err) {
-        if (missingSetup(err)) throw new Error('the database needs updating. Run supabase-setup.sql again in Supabase');
-        throw err;
-      }
-    },
-    async updatePoll(id, p, key) { await rpc('update_poll', { p_id: id, ...pollArgs(p), p_key: key }); },
-    async deletePoll(id, key) { await rpc('delete_poll', { p_id: id, p_key: key }); },
-    async checkKey(id, key) {
-      try { return (await rpc('can_manage_poll', { p_id: id, p_key: key })) === true; } catch (err) {
-        if (missingSetup(err)) throw new Error('the database needs updating. Run supabase-setup.sql again in Supabase');
-        throw err;
-      }
-    },
+    async createPoll(id, p) { await rpc('create_poll', { p_id: id, ...pollArgs(p) }); },
+    async updatePoll(id, p) { await rpc('update_poll', { p_id: id, ...pollArgs(p) }); },
+    async deletePoll(id) { await rpc('delete_poll', { p_id: id }); },
+    // Your own polls (the database only returns polls you own).
     async listPolls() {
+      if (!auth.user()) return [];
       const rows = await call('/polls?select=id,title,dates,created_at&order=created_at.desc&limit=200');
       return (rows || []).map((r) => ({ id: r.id, title: r.title, dates: r.dates || [] }));
     },
     async getPoll(id) {
-      const rows = await call(`/polls?id=eq.${q(id)}&select=*`);
-      const r = rows && rows[0];
+      const r = await rpc('get_poll', { p_id: id });
       if (!r) return null;
-      return { title: r.title, tz: r.tz, dates: r.dates, startMin: r.start_min, endMin: r.end_min, step: r.step, slots: (r.slots || []).map(Number), createdAt: r.created_at };
+      return { title: r.title, tz: r.tz, dates: r.dates, startMin: r.start_min, endMin: r.end_min, step: r.step, slots: (r.slots || []).map(Number), createdAt: r.created_at, isOwner: !!r.is_owner };
     },
-    async listResponses(pollId) {
-      const rows = await call(`/responses?poll_id=eq.${q(pollId)}&select=*&order=updated_at.asc`);
-      return (rows || []).map(fromRow);
-    },
-    async saveResponse(pollId, rid, d) {
-      await call('/responses?on_conflict=poll_id,id', {
-        method: 'POST',
-        headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
-        body: JSON.stringify({ poll_id: pollId, id: rid, name: d.name, tz: d.tz, slots: d.slots, updated_at: new Date().toISOString() }),
-      });
-    },
-    async deleteResponse(pollId, rid) {
-      await call(`/responses?poll_id=eq.${q(pollId)}&id=eq.${q(rid)}`, { method: 'DELETE' });
-    },
+    async listResponses(pollId) { return ((await rpc('list_responses', { p_poll: pollId })) || []).map(fromRow); },
+    async saveResponse(pollId, rid, d) { await rpc('save_response', { p_poll: pollId, p_id: rid, p_name: d.name, p_tz: d.tz, p_slots: d.slots }); },
+    async deleteResponse(pollId, rid) { await rpc('delete_response', { p_poll: pollId, p_id: rid }); },
   };
 }
 
@@ -395,8 +446,7 @@ function makeLocalStore() {
       ls.set('findatime:polls', all);
       ls.del(rkey(id));
     },
-    async checkKey() { return true; }, // demo mode: everything is on this device anyway
-    async getPoll(id) { return ls.get('findatime:polls', {})[id] || null; },
+    async getPoll(id) { const p = ls.get('findatime:polls', {})[id]; return p ? { ...p, isOwner: true } : null; },
     async listPolls() { return Object.entries(ls.get('findatime:polls', {})).map(([id, p]) => ({ id, title: p.title, dates: p.dates || [] })); },
     async listResponses(id) { return Object.values(ls.get(rkey(id), {})); },
     async saveResponse(id, rid, d) { const all = ls.get(rkey(id), {}); all[rid] = { id: rid, ...d, updatedAt: Date.now() }; ls.set(rkey(id), all); },
@@ -507,14 +557,8 @@ function newId() {
   const bytes = crypto.getRandomValues(new Uint8Array(10));
   return [...bytes].map((b) => chars[b % chars.length]).join('');
 }
-function newKey() {
-  return [...crypto.getRandomValues(new Uint8Array(18))].map((b) => b.toString(16).padStart(2, '0')).join('');
-}
-// The creator's manage key for a poll, or the site admin password, if this browser has one.
-const pollKey = (id) => ls.get('findatime:key:' + id, null);
-const manageKey = (id) => pollKey(id) || ls.get('findatime:admin', null);
+let auth = demoAuth; // set in main()
 function forgetPoll(id) {
-  ls.del('findatime:key:' + id);
   ls.del('findatime:me:' + id);
   ls.set('findatime:recent', ls.get('findatime:recent', []).filter((r) => r.id !== id));
 }
@@ -546,7 +590,7 @@ function moveFocus(els, r, c, dr, dc) {
 /* Create a poll                                                       */
 /* ------------------------------------------------------------------ */
 
-// `edit` is { id, poll, key } when editing an existing poll.
+// `edit` is { id, poll } when editing an existing poll.
 function showCreate(store, edit = null) {
   const poll = edit && edit.poll;
   const tz = poll ? poll.tz : detectTz();
@@ -613,11 +657,6 @@ function showCreate(store, edit = null) {
 
         ${edit ? `
           <div class="manage-extra">
-            ${pollKey(edit.id) ? `
-              <div>
-                <button type="button" class="link-btn" data-act="copy-manage">Copy manage link</button>
-                <p class="hint">Anyone with the manage link can edit or delete this poll. Use it to manage the poll from another device.</p>
-              </div>` : ''}
             <div>
               <button type="button" class="link-btn danger" data-act="delete">Delete this poll</button>
               <p class="hint">Deletes the poll and everyone's answers. This can't be undone.</p>
@@ -719,12 +758,6 @@ function showCreate(store, edit = null) {
     app.addEventListener('click', async (e) => {
       const act = e.target.closest('[data-act]');
       if (!act) return;
-      if (act.dataset.act === 'copy-manage') {
-        const url = new URL(location.href);
-        url.search = `?poll=${edit.id}&key=${pollKey(edit.id)}`;
-        try { await navigator.clipboard.writeText(url.href); act.textContent = 'Manage link copied'; } catch { window.prompt('Copy your manage link:', url.href); }
-        setTimeout(() => { act.textContent = 'Copy manage link'; }, 2000);
-      }
       if (act.dataset.act === 'delete') {
         if (!armed) {
           armed = true;
@@ -735,7 +768,7 @@ function showCreate(store, edit = null) {
         act.disabled = true;
         act.textContent = 'Deleting…';
         try {
-          await store.deletePoll(edit.id, edit.key);
+          await store.deletePoll(edit.id);
           forgetPoll(edit.id);
           location.href = './';
         } catch (err) {
@@ -769,14 +802,12 @@ function showCreate(store, edit = null) {
     const data = { title, tz: zone, dates, startMin: start, endMin: end, step, slots };
     try {
       if (edit) {
-        await store.updatePoll(edit.id, data, edit.key);
+        await store.updatePoll(edit.id, data);
         addRecent(edit.id, title);
         location.href = `?poll=${edit.id}`;
       } else {
         const id = newId();
-        const key = newKey();
-        await store.createPoll(id, { ...data, createdAt: Date.now() }, key);
-        ls.set('findatime:key:' + id, key);
+        await store.createPoll(id, { ...data, createdAt: Date.now() });
         addRecent(id, title);
         location.href = `?poll=${id}`;
       }
@@ -789,18 +820,9 @@ function showCreate(store, edit = null) {
   });
 }
 
-// The home page list of polls. It comes from the database, so it's the same on every
-// device; if the database can't be reached, it falls back to polls opened in this browser.
-async function fillPollList(store, el) {
-  if (!el) return;
-  let polls = null;
-  let heading = 'All polls';
-  try { polls = await store.listPolls(); } catch (err) { console.error(err); }
-  if (!polls) {
-    heading = 'Polls you opened on this device';
-    polls = ls.get('findatime:recent', []).map((r) => ({ id: r.id, title: r.title, dates: null }));
-  }
-  if (!polls.length) return;
+// Home page lists. Signed in: your own polls from the database, on any device.
+// Signed out: polls opened in this browser, so people can find polls they've answered.
+function pollListHtml(polls, heading, canEdit) {
   const today = keyOf(partsIn(Date.now(), detectTz()));
   const last = (p) => (p.dates && p.dates.length ? p.dates[p.dates.length - 1] : null);
   const first = (p) => (p.dates && p.dates.length ? p.dates[0] : '');
@@ -812,13 +834,91 @@ async function fillPollList(store, el) {
     <li>
       <a href="?poll=${esc(p.id)}">${esc(p.title)}</a>
       <span class="poll-dates">${esc(range(p))}</span>
-      ${manageKey(p.id) ? `<a class="recent-edit" href="?poll=${esc(p.id)}&amp;edit=1">Edit</a>` : ''}
+      ${canEdit ? `<a class="recent-edit" href="?poll=${esc(p.id)}&amp;edit=1">Edit</a>` : ''}
     </li>`;
-  el.innerHTML = `
+  return `
     <h2>${heading}</h2>
     ${upcoming.length ? `<ul>${upcoming.map(item).join('')}</ul>` : '<p class="hint">No upcoming polls.</p>'}
     ${past.length ? `<details class="past"><summary>Past polls (${past.length})</summary><ul>${past.map(item).join('')}</ul></details>` : ''}`;
+}
+async function fillPollList(store, el) {
+  if (!el) return;
+  try {
+    const mine = await store.listPolls();
+    el.innerHTML = mine.length
+      ? pollListHtml(mine, 'Your polls', true)
+      : '<h2>Your polls</h2><p class="hint">Polls you create show up here, on any device you sign in on.</p>';
+    el.hidden = false;
+  } catch (err) {
+    console.error(err);
+    el.innerHTML = `<h2>Your polls</h2><p class="hint error">Your polls didn't load: ${esc(err.message)}.</p>`;
+    el.hidden = false;
+  }
+}
+function fillRecentList(el) {
+  const recent = ls.get('findatime:recent', []).map((r) => ({ id: r.id, title: r.title, dates: null }));
+  if (!el || !recent.length) return;
+  el.innerHTML = pollListHtml(recent, 'Polls you opened on this device', false);
   el.hidden = false;
+}
+
+/* ------------------------------------------------------------------ */
+/* Sign in (poll owners only)                                          */
+/* ------------------------------------------------------------------ */
+
+function showSignIn(store, error) {
+  app.innerHTML = `
+    <section class="create">
+      <div class="create-intro">
+        <h1>Find a time that works for everyone</h1>
+        <p class="lede">Sign in to create a poll and see the ones you've made. To answer a poll, just open the link you were sent. No account needed.</p>
+      </div>
+      <form class="card create-form signin-form" novalidate>
+        <label class="field">
+          <span>Your email</span>
+          <input type="email" name="email" autocomplete="email" inputmode="email" placeholder="you@example.com" required>
+        </label>
+        <p class="form-error" role="alert"${error ? '' : ' hidden'}>${error ? `Sign-in didn't work: ${esc(error)}. Request a new link below.` : ''}</p>
+        <button class="btn primary" type="submit">Email me a sign-in link</button>
+        <p class="hint">We'll email you a link. Open it on this device to sign in. No password needed.</p>
+      </form>
+      <aside class="recent" hidden></aside>
+    </section>`;
+  fillRecentList(app.querySelector('.recent'));
+  const form = app.querySelector('form');
+  const errEl = form.querySelector('.form-error');
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const email = form.email.value.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { errEl.textContent = 'Enter the email address you want to sign in with.'; errEl.hidden = false; form.email.focus(); return; }
+    const btn = form.querySelector('button');
+    btn.disabled = true; btn.textContent = 'Sending…';
+    try {
+      await auth.sendLink(email);
+      form.innerHTML = `
+        <h2>Check your email</h2>
+        <p>We sent a sign-in link to <strong>${esc(email)}</strong>. Open it on this device and you'll come straight back here, signed in.</p>
+        <p class="hint">Nothing there after a few minutes? Check your spam folder, or <a href="">try again</a>.</p>`;
+    } catch (err) {
+      btn.disabled = false; btn.textContent = 'Email me a sign-in link';
+      errEl.textContent = /rate|seconds|too many/i.test(err.message)
+        ? `Too many sign-in emails just now (${err.message}). Wait a little and try again.`
+        : `The link wasn't sent: ${err.message}.`;
+      errEl.hidden = false;
+    }
+  });
+}
+
+function renderAccount() {
+  const el = document.getElementById('account');
+  if (!el || !auth.enabled) return;
+  const u = auth.user();
+  el.innerHTML = u
+    ? `<span class="account-email">${esc(u.email)}</span><button type="button" class="link-btn" data-auth="signout">Sign out</button>`
+    : (new URLSearchParams(location.search).get('poll') ? '<a href="./">Sign in to make your own poll</a>' : '');
+  el.hidden = !el.innerHTML;
+  const out = el.querySelector('[data-auth=signout]');
+  if (out) out.addEventListener('click', async () => { await auth.signOut(); location.href = './'; });
 }
 
 /* ------------------------------------------------------------------ */
@@ -837,10 +937,14 @@ async function showEdit(store, id) {
     app.innerHTML = messageView('There is no poll at this link', 'It may have been deleted. <a href="./">Create a new poll</a>.');
     return;
   }
-  const key = manageKey(id);
-  if (!key) { location.href = `?poll=${id}`; return; }
+  if (!poll.isOwner) {
+    app.innerHTML = auth.user()
+      ? messageView('Only the person who made this poll can edit it', `You're signed in as ${esc(auth.user().email)}. <a href="?poll=${esc(id)}">Back to the poll</a>.`)
+      : messageView('Sign in to edit this poll', `Only the person who made a poll can edit it. <a href="./">Sign in</a>, then open the poll again.`);
+    return;
+  }
   document.title = `Edit ${poll.title} | ${SITE}`;
-  showCreate(store, { id, poll, key });
+  showCreate(store, { id, poll });
 }
 
 /* ------------------------------------------------------------------ */
@@ -886,23 +990,12 @@ async function showPoll(store, id) {
     <section class="poll">
       <div class="poll-head">
         <h1 class="poll-title">${esc(poll.title)}</h1>
+        ${poll.isOwner ? `
         <div class="head-actions">
           <button class="btn" type="button" data-act="copy">Copy link</button>
           <button class="btn" type="button" data-act="edit">Edit poll</button>
-        </div>
+        </div>` : ''}
       </div>
-      <form class="unlock card" hidden>
-        <label class="field">
-          <span>Enter the admin password to edit this poll</span>
-          <input type="password" name="pw" autocomplete="current-password">
-        </label>
-        <div class="unlock-actions">
-          <button class="btn primary" type="submit">Unlock</button>
-          <button class="link-btn" type="button" data-act="unlock-cancel">Cancel</button>
-        </div>
-        <p class="hint">If you created this poll on another device, open the manage link you copied there instead.</p>
-        <p class="form-error" role="alert" hidden></p>
-      </form>
       <div class="tzline">
         <label for="tz-input">Showing times in</label>
         <div class="tz-host"></div>
@@ -1660,17 +1753,12 @@ async function showPoll(store, id) {
     if (!act) return;
     const a = act.dataset.act;
     if (a === 'copy') {
-      const url = location.href;
+      const url = `${location.origin}${location.pathname}?poll=${id}`;
       try { await navigator.clipboard.writeText(url); act.textContent = 'Link copied'; }
       catch { window.prompt('Copy this link:', url); }
       setTimeout(() => { act.textContent = 'Copy link'; }, 2000);
     }
-    if (a === 'edit') {
-      if (manageKey(id)) { location.href = `?poll=${id}&edit=1`; return; }
-      const f = $('.unlock');
-      f.hidden = false;
-      f.pw.focus();
-    }
+    if (a === 'edit') location.href = `?poll=${id}&edit=1`;
     if (a === 'tz-mine') setTz(detectTz());
     if (a === 'see-results') {
       switchTab('group');
@@ -1678,7 +1766,6 @@ async function showPoll(store, id) {
     }
     if (a === 'hours-all') setHours({ from: 0, to: 1440 });
     if (a === 'answered-off') { $('.answered-only').checked = false; S.answeredOnly = false; ls.set('findatime:answered:' + id, false); renderGroup(); }
-    if (a === 'unlock-cancel') $('.unlock').hidden = true;
     if (a === 'change-name') {
       clearTimeout(saveTimer);
       S.me = null; S.mine = new Set(); S.mineLoaded = false;
@@ -1703,27 +1790,6 @@ async function showPoll(store, id) {
       } catch (err) {
         setStatus(`Not removed: ${err.message}`, true);
       }
-    }
-  });
-
-  $('.unlock').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const f = e.currentTarget;
-    const err = f.querySelector('.form-error');
-    const pw = f.pw.value;
-    if (!pw) return;
-    err.hidden = true;
-    try {
-      if (await store.checkKey(id, pw)) {
-        ls.set('findatime:admin', pw);
-        location.href = `?poll=${id}&edit=1`;
-      } else {
-        err.textContent = "That password doesn't work for this poll.";
-        err.hidden = false;
-      }
-    } catch (ex) {
-      err.textContent = `Couldn't check the password: ${ex.message}.`;
-      err.hidden = false;
     }
   });
 
@@ -1762,17 +1828,20 @@ async function main() {
   document.querySelectorAll('[data-site-name]').forEach((el) => { el.textContent = SITE; });
   const sb = CFG.supabase || {};
   let store;
-  if (sb.url && sb.key) store = makeSupabaseStore(sb);
-  else { store = makeLocalStore(); document.getElementById('demo-banner').hidden = false; }
+  if (sb.url && sb.key) {
+    auth = makeAuth(sb);
+    store = makeSupabaseStore(sb, auth);
+  } else {
+    store = makeLocalStore();
+    document.getElementById('demo-banner').hidden = false;
+  }
+  const signInError = await auth.fromRedirect();
+  renderAccount();
   const params = new URLSearchParams(location.search);
   const id = (params.get('poll') || '').trim();
-  if (id && params.get('key')) {
-    // Opened from a manage link: remember the key on this device, then tidy the address bar.
-    ls.set('findatime:key:' + id, params.get('key'));
-    history.replaceState(null, '', `?poll=${encodeURIComponent(id)}&edit=1`);
-    await showEdit(store, id);
-  } else if (id && params.get('edit')) await showEdit(store, id);
+  if (id && params.get('edit')) await showEdit(store, id);
   else if (id) await showPoll(store, id);
+  else if (auth.enabled && !auth.user()) showSignIn(store, signInError);
   else showCreate(store);
 }
 
